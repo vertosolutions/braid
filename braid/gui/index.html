@@ -60,7 +60,12 @@
 
   <section class="gate" id="v-token" hidden>
     <h1>Open Braid from your terminal</h1>
-    <p class="lede">This page needs the link printed by <code>braid gui</code>. It contains a one-time access token.</p>
+    <p class="lede" id="gate-missing">Run <code>braid gui</code>. It opens this page with a private access link, which this page needs.</p>
+    <p class="lede" id="gate-expired" hidden>This link belongs to an earlier Braid session. Each time Braid starts, it makes a new link. Run <code>braid gui</code> again, or paste the newest link from your terminal.</p>
+    <form id="gate-form" class="stack">
+      <label>Link from your terminal <input id="gate-link" placeholder="http://127.0.0.1:8787/#token=..." autocomplete="off" spellcheck="false"></label>
+      <button class="primary" type="submit">Open Braid</button>
+    </form>
   </section>
 
   <!-- encrypt -->

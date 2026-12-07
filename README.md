@@ -58,7 +58,7 @@ cd braid
 ```
 
 ```powershell
-python -m venv .venv; .venv\Scripts\pip install -e .
+python -m venv .venv; .\.venv\Scripts\pip install -e .
 ```
 
 On macOS or Linux, run `source .venv/bin/activate && pip install -e .` instead. The commands below then work as plain `braid ...`.
@@ -66,7 +66,7 @@ On macOS or Linux, run `source .venv/bin/activate && pip install -e .` instead. 
 ### Open the app
 
 ```powershell
-.venv\Scripts\braid gui
+.\.venv\Scripts\braid gui
 ```
 
 Braid opens in your browser at `http://127.0.0.1:8787`. It runs only on your computer, and nothing is sent anywhere.
@@ -78,6 +78,8 @@ Braid opens in your browser at `http://127.0.0.1:8787`. It runs only on your com
 5. **Decrypt:** paste a message or drop a `.brd` file. Braid tells you who sent it and whether the signature checks out.
 
 The app locks itself after 15 minutes without use.
+
+**If the page says it needs a link from your terminal:** each start of `braid gui` creates a new private link. Older links and bookmarks stop working. Run `braid gui` again; if Braid is already running, the command just reopens it. You can also paste the newest link from your terminal into the box on that page.
 
 ## Fast mode and normal mode
 
@@ -124,7 +126,7 @@ Running a service with its own key storage? Use `Braid.from_identity(identity, d
 ## REST API (any language)
 
 ```powershell
-.venv\Scripts\braid serve --port 8787
+.\.venv\Scripts\braid serve --port 8787
 ```
 
 The server listens only on this computer, and every request needs the token it writes to `~/.braid/server.json`. To choose the token yourself, set `BRAID_API_TOKEN`.
@@ -155,30 +157,30 @@ print(c.decrypt(c.encrypt_text("hi", mode="fast"))["text"])
 ## Command line
 
 ```powershell
-.venv\Scripts\braid lock secret.pdf secret.pdf.brd
+.\.venv\Scripts\braid lock secret.pdf secret.pdf.brd
 ```
 
 ```powershell
-.venv\Scripts\braid unlock secret.pdf.brd secret.pdf
+.\.venv\Scripts\braid unlock secret.pdf.brd secret.pdf
 ```
 
 ```powershell
-.venv\Scripts\braid identity new alice --out alice.id
+.\.venv\Scripts\braid identity new alice --out alice.id
 ```
 
 ```powershell
-.venv\Scripts\braid seal --to bob.bundle --pin <bob's fingerprint> --sign-as alice.id --mode fast report.xlsx report.brd
+.\.venv\Scripts\braid seal --to bob.bundle --pin <bob's fingerprint> --sign-as alice.id --mode fast report.xlsx report.brd
 ```
 
 ```powershell
-.venv\Scripts\braid open --as bob.id --from alice.bundle report.brd report.xlsx
+.\.venv\Scripts\braid open --as bob.id --from alice.bundle report.brd report.xlsx
 ```
 
 Run `braid --help` for every command. `lock --device` ties a file to this computer; it works on Windows only for now.
 
 ## What has been tested
 
-There are 80 automated tests: functional checks plus an adversarial suite that attacks Braid the way a real attacker would. Every attack was stopped. Where it makes sense, each test also hands the attacker the missing piece to show the attack *would* work then, which proves the defence is doing the job.
+There are 82 automated tests: functional checks plus an adversarial suite that attacks Braid the way a real attacker would. Every attack was stopped. Where it makes sense, each test also hands the attacker the missing piece to show the attack *would* work then, which proves the defence is doing the job.
 
 Examples:
 - An attacker who completely breaks any one or two kinds of maths still can't read high-tier messages.
@@ -188,7 +190,7 @@ Examples:
 Full results and known limits are in [PENTEST_REPORT.md](PENTEST_REPORT.md). Run the tests yourself:
 
 ```powershell
-.venv\Scripts\pip install -e .[test]; .venv\Scripts\python -m pytest tests -q
+.\.venv\Scripts\pip install -e .[test]; .\.venv\Scripts\python -m pytest tests -q
 ```
 
 ## Known limits

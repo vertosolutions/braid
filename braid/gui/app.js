@@ -97,7 +97,7 @@ async function api(method, path, body, opt = {}) {
     let msg = res.statusText;
     try { msg = (await res.json()).error || msg; } catch (_) { /* not JSON */ }
     if (res.status === 423) { await refresh(); msg = 'Braid locked itself. Unlock to continue.'; }
-    if (res.status === 401) { showGate('v-token'); }
+    if (res.status === 401) { tokenRejected(); }
     throw new ApiError(msg);
   }
   if (opt.binary) return { blob: await res.blob(), headers: res.headers };
@@ -105,6 +105,20 @@ async function api(method, path, body, opt = {}) {
 }
 
 // ---------------------------------------------------------------- routing
+function tokenRejected() {
+  sessionStorage.removeItem('braid-token');
+  $('#gate-missing').hidden = !!state.token;
+  $('#gate-expired').hidden = !state.token;
+  state.token = null;
+  showGate('v-token');
+}
+function takeToken(text) {
+  const m = String(text).match(/token=([\w-]+)/) || String(text).trim().match(/^([\w-]{20,})$/);
+  if (!m) return false;
+  sessionStorage.setItem('braid-token', m[1]);
+  state.token = m[1];
+  return true;
+}
 function showGate(id) {
   $$('main > section').forEach(s => { s.hidden = s.id !== id; });
   $('#tabs').hidden = true;
@@ -125,7 +139,7 @@ async function refresh() {
   state.status = await fetch('/v1/status', { headers: { Authorization: 'Bearer ' + state.token } })
     .then(r => (r.ok ? r.json() : Promise.reject(r)))
     .catch(() => null);
-  if (!state.status) return showGate('v-token');
+  if (!state.status) return tokenRejected();
   if (!state.status.has_identity) return showGate('v-create');
   if (!state.status.unlocked) return showGate('v-unlock');
   $('#who-name').textContent = state.status.identity.name;
@@ -424,12 +438,19 @@ function wire() {
 
 // ---------------------------------------------------------------- boot
 (function boot() {
-  const m = location.hash.match(/token=([\w-]+)/);
-  if (m) {
-    sessionStorage.setItem('braid-token', m[1]);
+  if (takeToken(location.hash)) {
     history.replaceState(null, '', location.pathname);   // take the token out of the address bar
   }
   state.token = sessionStorage.getItem('braid-token');
+  window.addEventListener('hashchange', () => {          // a new link opened in this same tab
+    if (takeToken(location.hash)) { history.replaceState(null, '', location.pathname); refresh(); }
+  });
+  $('#gate-form').addEventListener('submit', e => {
+    e.preventDefault();
+    if (!takeToken($('#gate-link').value)) { toast('That does not look like a Braid link.'); return; }
+    $('#gate-link').value = '';
+    refresh();
+  });
   wire();
   if (!state.token) return showGate('v-token');
   refresh();

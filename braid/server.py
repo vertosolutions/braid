@@ -37,10 +37,13 @@ import io
 import json
 import os
 import secrets
+import socket
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -84,6 +87,14 @@ class HTTPError(Exception):
 
 class BraidHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    # On Windows SO_REUSEADDR lets a second server bind the same port, and
+    # requests then land on either one at random. Claim the port exclusively.
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self):
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(self, addr, sdk: Braid, token: str, max_body: int = DEFAULT_MAX_BODY,
                  idle_lock: int = DEFAULT_IDLE_LOCK, extra_hosts: list[str] | None = None):
@@ -376,20 +387,50 @@ def write_discovery(srv: BraidHTTPServer, keystore_path: str) -> str:
     return p
 
 
+def find_running(keystore_path: str, timeout: float = 2.0) -> dict | None:
+    """The server already running for this keystore, if its discovery file is
+    current and it accepts the token in it."""
+    try:
+        with open(os.path.join(keystore_path, "server.json")) as f:
+            info = json.load(f)
+        req = urllib.request.Request(info["url"] + "/v1/status",
+                                     headers={"Authorization": "Bearer " + info["token"]})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return info if r.status == 200 else None
+    except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError):
+        return None
+
+
 def serve(keystore: str | None = None, host: str = "127.0.0.1", port: int = 0,
           open_browser: bool = True, idle_lock: int = DEFAULT_IDLE_LOCK,
           default_mode: str = "normal") -> None:
     sdk = Braid.open(keystore, default_mode=default_mode)
+    running = find_running(sdk.keystore.path)
+    if running:
+        gui = f"{running['url']}/#token={running['token']}"
+        print(f"Braid is already running for this keystore on {running['url']} "
+              f"(process {running.get('pid')}).")
+        print(f"GUI: {gui}", flush=True)
+        if open_browser:
+            webbrowser.open(gui)
+        return
     if host not in ("127.0.0.1", "localhost", "::1"):
         print("WARNING: listening beyond this machine. Put it behind TLS and a firewall.",
               file=sys.stderr)
-    srv = make_server(sdk, host, port, idle_lock=idle_lock,
-                      extra_hosts=[host] if host not in ("127.0.0.1", "localhost") else None)
+    extra = [host] if host not in ("127.0.0.1", "localhost") else None
+    try:
+        srv = make_server(sdk, host, port, idle_lock=idle_lock, extra_hosts=extra)
+    except OSError:
+        if not port:
+            raise
+        print(f"Port {port} is in use by another program; using a free port instead.",
+              file=sys.stderr)
+        srv = make_server(sdk, host, 0, idle_lock=idle_lock, extra_hosts=extra)
     disc = write_discovery(srv, sdk.keystore.path)
     gui = f"{srv.url}/#token={srv.token}"
     print(f"Braid API on {srv.url}  (keystore: {sdk.keystore.path})")
     print(f"GUI: {gui}")
-    print(f"API token written to {disc}")
+    print(f"API token written to {disc}", flush=True)
     if open_browser:
         webbrowser.open(gui)
     try:
@@ -398,6 +439,7 @@ def serve(keystore: str | None = None, host: str = "127.0.0.1", port: int = 0,
         pass
     finally:
         sdk.lock()
+        srv.server_close()
         try:
             os.remove(disc)
         except OSError:

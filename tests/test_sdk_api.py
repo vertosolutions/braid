@@ -285,3 +285,33 @@ def test_idle_auto_lock(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_two_servers_cannot_share_a_port(tmp_path):
+    """Windows lets SO_REUSEADDR sockets share a port; requests then hit either
+    server at random and a valid GUI link fails half the time."""
+    a = make_server(Braid.open(str(tmp_path / "a")), token="a" * 43, idle_lock=0)
+    try:
+        with pytest.raises(OSError):
+            make_server(Braid.open(str(tmp_path / "b")), port=a.server_address[1],
+                        token="b" * 43, idle_lock=0)
+    finally:
+        a.server_close()
+
+
+def test_gui_command_reuses_the_running_server(tmp_path, monkeypatch):
+    from braid import server as S
+    ks = str(tmp_path / "ks")
+    srv = make_server(Braid.open(ks), token="r" * 43, idle_lock=0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        S.write_discovery(srv, ks)
+        assert S.find_running(ks)["token"] == "r" * 43
+        opened = []
+        monkeypatch.setattr(S.webbrowser, "open", opened.append)
+        S.serve(ks, port=0, open_browser=True)            # returns at once: already running
+        assert opened == [f"{srv.url}/#token={'r' * 43}"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert S.find_running(ks) is None                       # stale discovery file is ignored
