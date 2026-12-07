@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+
+# local keys, demo data and outputs: never commit these
+.demo-keystore/
+.braid/
+server.json
+*.brd
+*.brd.part
+*.part
+
+# editor / tooling
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

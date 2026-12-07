@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Braid</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <div class="brand">
+    <svg class="mark" viewBox="0 0 40 24" aria-hidden="true">
+      <path d="M2 6 C 12 6, 12 18, 20 18 S 28 6, 38 6" class="m1"/>
+      <path d="M2 12 C 12 12, 12 6, 20 6 S 28 18, 38 18" class="m2"/>
+      <path d="M2 18 C 12 18, 12 12, 20 12 S 28 12, 38 12" class="m3"/>
+    </svg>
+    <span>Braid</span>
+  </div>
+  <nav class="tabs" id="tabs" hidden>
+    <button data-view="encrypt" class="on">Encrypt</button>
+    <button data-view="decrypt">Decrypt</button>
+    <button data-view="contacts">Contacts</button>
+    <button data-view="me">My key</button>
+  </nav>
+  <div class="who" id="who" hidden>
+    <span id="who-name"></span>
+    <button class="quiet" id="btn-lock">Lock</button>
+  </div>
+</header>
+
+<main>
+  <!-- first run -->
+  <section class="gate" id="v-create" hidden>
+    <h1>Set up your key</h1>
+    <p class="lede">Braid creates a private key on this computer, protected by your passphrase. Nothing is sent anywhere.</p>
+    <form id="f-create" class="stack">
+      <label>Your name <input name="name" required maxlength="64" autocomplete="off" placeholder="Alice"></label>
+      <label>Passphrase <input name="passphrase" type="password" required minlength="8" autocomplete="new-password"></label>
+      <label>Repeat passphrase <input name="passphrase2" type="password" required minlength="8" autocomplete="new-password"></label>
+      <fieldset class="seg">
+        <legend>Protection</legend>
+        <label><input type="radio" name="tier" value="high" checked> High: three independent kinds of maths</label>
+        <label><input type="radio" name="tier" value="standard"> Standard: two, smaller messages</label>
+      </fieldset>
+      <button class="primary" type="submit">Create my key</button>
+      <p class="hint">Creating keys takes a few seconds.</p>
+    </form>
+  </section>
+
+  <section class="gate" id="v-unlock" hidden>
+    <h1>Unlock Braid</h1>
+    <p class="lede" id="unlock-lede">Enter your passphrase to use your key.</p>
+    <form id="f-unlock" class="stack">
+      <label>Passphrase <input name="passphrase" type="password" required autocomplete="current-password" autofocus></label>
+      <button class="primary" type="submit">Unlock</button>
+    </form>
+  </section>
+
+  <section class="gate" id="v-token" hidden>
+    <h1>Open Braid from your terminal</h1>
+    <p class="lede">This page needs the link printed by <code>braid gui</code>. It contains a one-time access token.</p>
+  </section>
+
+  <!-- encrypt -->
+  <section class="view" id="v-encrypt" hidden>
+    <div class="cols">
+      <div class="col">
+        <h2>What to protect</h2>
+        <div class="kind" role="tablist" id="enc-kind">
+          <button role="tab" data-kind="text" class="on">Text</button>
+          <button role="tab" data-kind="file">Files</button>
+          <button role="tab" data-kind="json">JSON</button>
+        </div>
+        <textarea id="enc-text" placeholder="Type or paste a message, a password, a note…" spellcheck="false"></textarea>
+        <textarea id="enc-json" placeholder='{"api_key": "…", "expires": "2027-01-01"}' spellcheck="false" hidden></textarea>
+        <div class="drop" id="enc-drop" hidden tabindex="0">
+          <input type="file" id="enc-files" multiple hidden>
+          <p><strong>Drop files here</strong> or <button class="link" id="enc-pick" type="button">choose files</button></p>
+          <ul class="files" id="enc-filelist"></ul>
+        </div>
+      </div>
+      <div class="col side">
+        <h2>Who can open it</h2>
+        <label class="row"><input type="checkbox" id="enc-self" checked> <span>Me</span></label>
+        <div id="enc-contacts" class="people"></div>
+        <p class="empty" id="enc-nocontacts" hidden>No contacts yet. Add people in <button class="link" data-goto="contacts" type="button">Contacts</button>.</p>
+        <label class="row"><input type="checkbox" id="enc-usepass"> <span>Anyone with a password</span></label>
+        <input type="password" id="enc-pass" placeholder="At least 8 characters" autocomplete="new-password" hidden>
+        <hr>
+        <label class="row"><input type="checkbox" id="enc-sign" checked> <span>Sign it, so they know it's from me</span></label>
+        <fieldset class="seg mode" id="enc-mode">
+          <legend>Signature</legend>
+          <label><input type="radio" name="enc-mode" value="fast"> <span><b>Fast.</b> About 5 KB, instant.</span></label>
+          <label><input type="radio" name="enc-mode" value="normal" checked> <span><b>Normal.</b> Strongest, about 35 KB, takes a second.</span></label>
+        </fieldset>
+        <button class="primary wide" id="btn-encrypt">Encrypt</button>
+      </div>
+    </div>
+    <div class="result" id="enc-result" hidden></div>
+  </section>
+
+  <!-- decrypt -->
+  <section class="view" id="v-decrypt" hidden>
+    <div class="cols">
+      <div class="col">
+        <h2>Paste a message or drop a .brd file</h2>
+        <textarea id="dec-text" placeholder="-----BEGIN BRAID MESSAGE-----" spellcheck="false"></textarea>
+        <div class="drop small" id="dec-drop" tabindex="0">
+          <input type="file" id="dec-files" multiple hidden accept=".brd,application/octet-stream">
+          <p><strong>Drop .brd files here</strong> or <button class="link" id="dec-pick" type="button">choose files</button></p>
+          <ul class="files" id="dec-filelist"></ul>
+        </div>
+      </div>
+      <div class="col side">
+        <h2>Open it</h2>
+        <p class="hint">Messages sent to you open with your key. Use a password only if the sender gave you one.</p>
+        <input type="password" id="dec-pass" placeholder="Password (optional)" autocomplete="off">
+        <button class="primary wide" id="btn-decrypt">Decrypt</button>
+      </div>
+    </div>
+    <div class="result" id="dec-result" hidden></div>
+  </section>
+
+  <!-- contacts -->
+  <section class="view" id="v-contacts" hidden>
+    <div class="cols">
+      <div class="col">
+        <h2>Contacts</h2>
+        <ul class="contacts" id="contact-list"></ul>
+        <p class="empty" id="contact-empty">You haven't added anyone. Ask a contact for their public key file and their fingerprint.</p>
+      </div>
+      <div class="col side">
+        <h2>Add a contact</h2>
+        <form id="f-contact" class="stack">
+          <label>Name <input name="name" required maxlength="64" autocomplete="off"></label>
+          <label>Their public key
+            <textarea name="bundle" rows="4" placeholder="Paste it, or choose their .bundle file below" spellcheck="false"></textarea>
+          </label>
+          <input type="file" id="contact-file" accept=".bundle,.json">
+          <label>Fingerprint
+            <input name="fingerprint" required autocomplete="off" class="mono" placeholder="Read to you by the contact">
+          </label>
+          <p class="hint">Check the fingerprint with them by phone or in person. A matching fingerprint is what proves the key is really theirs.</p>
+          <button class="primary" type="submit">Add contact</button>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <!-- me -->
+  <section class="view" id="v-me" hidden>
+    <div class="cols">
+      <div class="col">
+        <h2 id="me-name"></h2>
+        <p class="hint">Your fingerprint. Read it to people who add you, so they can check it.</p>
+        <p class="fp" id="me-fp"></p>
+        <p id="me-tier" class="hint"></p>
+        <div class="actions">
+          <button class="primary" id="btn-bundle-dl">Download my public key</button>
+          <button id="btn-bundle-copy">Copy my public key</button>
+        </div>
+      </div>
+      <div class="col side">
+        <h2>Change passphrase</h2>
+        <form id="f-pass" class="stack">
+          <label>Current passphrase <input name="old" type="password" required autocomplete="current-password"></label>
+          <label>New passphrase <input name="new" type="password" required minlength="8" autocomplete="new-password"></label>
+          <button type="submit">Change passphrase</button>
+        </form>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
