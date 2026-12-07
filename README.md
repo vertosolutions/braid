@@ -5,7 +5,7 @@
 Most encryption today rests on one hard maths problem. If someone breaks it, with a quantum computer, a new algorithm or AI-assisted cryptanalysis, every message protected by it is exposed. Braid protects each message with several independent kinds of maths at once and braids their keys together. To read a message, an attacker has to break **all** of them.
 
 > [!WARNING]
-> **Braid is a research prototype and has not been audited.** Don't use it to protect real secrets yet. [PENTEST_REPORT.md](PENTEST_REPORT.md) lists what was tested and what wasn't.
+> **Braid is a research prototype and has not been independently audited.** Don't use it to protect real secrets yet. [SECURITY_AUDIT.md](SECURITY_AUDIT.md) and [PENTEST_REPORT.md](PENTEST_REPORT.md) list what was tested and what wasn't.
 
 ## What you can do with it
 
@@ -180,14 +180,14 @@ Run `braid --help` for every command. `lock --device` ties a file to this comput
 
 ## What has been tested
 
-There are 82 automated tests: functional checks plus an adversarial suite that attacks Braid the way a real attacker would. Every attack was stopped. Where it makes sense, each test also hands the attacker the missing piece to show the attack *would* work then, which proves the defence is doing the job.
+There are 109 automated tests: functional checks, an adversarial suite that attacks Braid the way a real attacker would, and a regression test for every issue found in the security audit. Every attack is stopped. Where it makes sense, each test also hands the attacker the missing piece to show the attack *would* work then, which proves the defence is doing the job.
 
 Examples:
 - An attacker who completely breaks any one or two kinds of maths still can't read high-tier messages.
 - At maximum tier, breaking all three public-key strands *plus* corrupting two of five relays still isn't enough.
 - Bit flips, truncation, reordering, splicing, downgrade attempts, forged keys, stripped or relabelled signatures, and hostile file names are all rejected.
 
-Full results and known limits are in [PENTEST_REPORT.md](PENTEST_REPORT.md). Run the tests yourself:
+Full results and known limits are in [PENTEST_REPORT.md](PENTEST_REPORT.md) and [SECURITY_AUDIT.md](SECURITY_AUDIT.md). Run the tests yourself:
 
 ```powershell
 .\.venv\Scripts\pip install -e .[test]; .\.venv\Scripts\python -m pytest tests -q
@@ -195,11 +195,21 @@ Full results and known limits are in [PENTEST_REPORT.md](PENTEST_REPORT.md). Run
 
 ## Known limits
 
-- **Not audited.** The cryptographic building blocks are standard, but the way Braid combines them has no formal proof yet.
+- **Not independently audited.** The cryptographic building blocks are standard, but the way Braid combines them has no formal proof yet.
 - **Big messages.** Post-quantum keys and signatures are large. A high-tier encrypted item adds about 16 KB, and a public key is about 62 KB.
 - **Metadata is visible.** Braid hides what you say, not who you're talking to or how much.
 - **HQC isn't a final standard yet**, so the file format may change.
 - **Pure-Python prototype.** It isn't constant-time and can't wipe secrets from memory. A production version should move the core to Rust.
+
+## Security
+
+Found a vulnerability? Please report it privately. [SECURITY.md](SECURITY.md) explains how, and what's in scope.
+
+Version 0.2.0 fixes all 19 issues from the [security audit](SECURITY_AUDIT.md). The most important fix stops a malicious sender from showing different recipients different content under one signature. If you used 0.1.0:
+- **Your keystore** upgrades itself the next time you unlock it.
+- **Locked local files** still open.
+- **Anything you sent to other people** must be encrypted again.
+- **Exported public keys:** export yours again and have your contacts re-add it.
 
 ## Roadmap
 
@@ -220,7 +230,8 @@ Full results and known limits are in [PENTEST_REPORT.md](PENTEST_REPORT.md). Run
 | `braid/sdk.py`, `braid/server.py`, `braid/client.py` | SDK, REST API, API client |
 | `braid/gui/` | The browser app |
 | `braid/cli.py` | Command line |
-| `tests/` | Functional, adversarial, SDK/API and signature-mode tests |
+| `braid/fsutil.py` | Owner-only, atomic file writes for keys and plaintext |
+| `tests/` | Functional, adversarial, SDK/API, signature-mode and audit regression tests |
 
 ## License
 

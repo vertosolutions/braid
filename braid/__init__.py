@@ -11,7 +11,7 @@ from .policy import Policy, PolicyAuthority, PolicyStore
 from .relay import Relay, RelayNetwork
 from .session import Session
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = [
     "AsLocal", "AsRecipient", "OpenResult", "ToLocal", "ToRecipient", "inspect", "lock", "open_",
     "open_stream", "rewrap", "seal", "seal_stream", "unlock", "AuthenticationError", "BraidError",

@@ -17,6 +17,7 @@ from __future__ import annotations
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, mldsa
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
 from pqcrypto.sign import slh_dsa_sha2_256s as slh
 
 from .encoding import Reader, Writer, b64d, b64e, canonical_json, lp
@@ -27,6 +28,9 @@ ALG_ECDSA = "ecdsa-p384"
 ALG_MLDSA = "ml-dsa-87"
 ALG_SLHDSA = "slh-dsa-sha2-256s"
 ALL_ALGS = (ALG_ECDSA, ALG_MLDSA, ALG_SLHDSA)
+# P-384 group order. ECDSA (r, s) and (r, n - s) are both valid; only the low-s
+# form is produced and accepted, so a signature cannot be altered by anyone.
+P384_N = 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973
 PQ_ALGS = (ALG_MLDSA, ALG_SLHDSA)
 
 MODE_NORMAL = "normal"
@@ -85,6 +89,9 @@ class HybridVerifyKey:
     def _verify_one(self, alg: str, tbs: bytes, sig: bytes) -> bool:
         try:
             if alg == ALG_ECDSA:
+                r_, s_ = decode_dss_signature(sig)
+                if s_ > P384_N // 2 or encode_dss_signature(r_, s_) != sig:
+                    return False          # high-s or non-canonical DER: malleated
                 ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP384R1(), self.pubs[alg]).verify(
                     sig, tbs, ec.ECDSA(hashes.SHA384()))
             elif alg == ALG_MLDSA:
@@ -175,7 +182,8 @@ class HybridSigningKey:
         w = Writer().u8(_MODE_IDS[mode]).u8(len(algs))
         for alg in algs:
             if alg == ALG_ECDSA:
-                sig = self._ec.sign(tbs, ec.ECDSA(hashes.SHA384()))
+                r_, s_ = decode_dss_signature(self._ec.sign(tbs, ec.ECDSA(hashes.SHA384())))
+                sig = encode_dss_signature(r_, min(s_, P384_N - s_))
             elif alg == ALG_MLDSA:
                 sig = self._ml.sign(tbs)
             elif alg == ALG_SLHDSA:

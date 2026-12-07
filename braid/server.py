@@ -9,6 +9,8 @@ Security model (it holds an unlocked identity, so it is treated as sensitive):
 - a cross-origin `Origin` header is refused and no CORS headers are ever sent
   (blocks other websites from driving the API through your browser);
 - strict Content-Security-Policy, no caching, request size cap, idle auto-lock;
+- socket timeouts and a cap on concurrent requests (no slow-connection exhaustion);
+- one shared slowdown for every endpoint that checks your passphrase;
 - passphrases and plaintext are never logged.
 
 Endpoints (JSON unless noted):
@@ -47,7 +49,9 @@ import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from .encoding import safe_json_loads
 from .errors import AuthenticationError, BraidError, PolicyError
+from .fsutil import private_dir, write_private
 from . import container as C
 from .sdk import MODES, Braid, LockedError, armor, safe_filename, to_blob
 
@@ -59,6 +63,17 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' 
        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 DEFAULT_MAX_BODY = 512 * 1024 * 1024
 DEFAULT_IDLE_LOCK = 15 * 60
+MAX_CONCURRENT = 16
+MIN_TOKEN_LEN = 32
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _disposition(name: str) -> str:
+    """Content-Disposition that survives any file name (RFC 6266 / RFC 5987).
+    HTTP headers are Latin-1; a raw 'отчёт.pdf' used to break the response."""
+    fallback = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\%;' else "_" for ch in name)
+    return (f'attachment; filename="{fallback or "file"}"; '
+            f"filename*=UTF-8''{urllib.parse.quote(name, safe='')}")
 
 
 def _enc_info(blob: bytes, mode: str | None) -> dict:
@@ -74,9 +89,28 @@ def _b64u_json(obj) -> str:
 
 def _from_b64u_json(s: str):
     try:
-        return json.loads(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)))
-    except (ValueError, binascii.Error) as e:
+        obj = safe_json_loads(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)))
+    except (ValueError, binascii.Error, BraidError) as e:
         raise BraidError("bad X-Braid-Options header") from e
+    if not isinstance(obj, dict):
+        raise BraidError("bad X-Braid-Options header")
+    return obj
+
+
+_REQUIRED = object()
+
+
+def _field(obj: dict, key: str, kind=str, default=_REQUIRED):
+    """Typed access to request fields: wrong types are a 400, never a crash."""
+    v = obj.get(key, default)
+    if v is _REQUIRED:
+        raise HTTPError(400, f"missing field '{key}'")
+    if v is None and default is None:
+        return None
+    if not isinstance(v, kind) or (kind is not bool and isinstance(v, bool)):
+        names = kind.__name__ if isinstance(kind, type) else "/".join(k.__name__ for k in kind)
+        raise HTTPError(400, f"field '{key}' must be {names}")
+    return v
 
 
 class HTTPError(Exception):
@@ -96,8 +130,44 @@ class BraidHTTPServer(ThreadingHTTPServer):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 
+    def process_request(self, request, client_address):
+        # Bounded concurrency: past the cap, refuse instead of spawning threads forever.
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def check_passphrase(self, fn):
+        """Run something that verifies the user's passphrase, one at a time,
+        slowing down after repeated failures. Shared by every such endpoint, so
+        parallel requests or a second endpoint cannot bypass it."""
+        with self._auth_lock:
+            if self.unlock_failures >= 5:
+                time.sleep(min(2 ** (self.unlock_failures - 5), 30))
+            try:
+                out = fn()
+            except AuthenticationError:
+                self.unlock_failures += 1
+                raise AuthenticationError("wrong passphrase") from None
+            self.unlock_failures = 0
+            return out
+
     def __init__(self, addr, sdk: Braid, token: str, max_body: int = DEFAULT_MAX_BODY,
                  idle_lock: int = DEFAULT_IDLE_LOCK, extra_hosts: list[str] | None = None):
+        if len(token) < MIN_TOKEN_LEN:
+            raise ValueError(f"API token must be at least {MIN_TOKEN_LEN} characters")
+        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+        self._auth_lock = threading.Lock()
         super().__init__(addr, Handler)
         self.sdk = sdk
         self.token = token
@@ -127,6 +197,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "Braid"
     sys_version = ""
     protocol_version = "HTTP/1.1"
+    timeout = 60          # seconds per socket operation: idle/slow connections are dropped
 
     def log_message(self, fmt, *args):  # never log request contents
         if os.environ.get("BRAID_HTTP_LOG"):
@@ -189,8 +260,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.headers.get("Content-Type", "").startswith("application/json"):
             raise HTTPError(415, "Content-Type must be application/json")
         try:
-            obj = json.loads(self._body() or b"{}")
-        except ValueError:
+            obj = safe_json_loads(self._body() or b"{}")
+        except BraidError:
             raise HTTPError(400, "invalid JSON") from None
         if not isinstance(obj, dict):
             raise HTTPError(400, "JSON object expected")
@@ -226,7 +297,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": str(e) or type(e).__name__, "type": type(e).__name__})
         except (KeyError, TypeError, ValueError) as e:
             self._json(400, {"error": f"bad request: {e}", "type": "BadRequest"})
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            if os.environ.get("BRAID_HTTP_LOG"):        # type only: never request contents
+                sys.stderr.write(f"internal error: {type(e).__name__}\n")
             self._json(500, {"error": "internal error", "type": "InternalError"})
 
     def do_GET(self):
@@ -253,19 +326,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_POST_identity(self, _):
         b = self._json_body()
-        self._json(200, self.sdk.create_identity(b["name"], b["passphrase"], b.get("tier", "high")))
+        self._json(200, self.sdk.create_identity(_field(b, "name"), _field(b, "passphrase"),
+                                                 _field(b, "tier", str, "high")))
 
     def r_POST_unlock(self, _):
-        if self.server.unlock_failures >= 5:
-            time.sleep(min(2 ** (self.server.unlock_failures - 5), 30))   # slow down guessing
         b = self._json_body()
-        try:
-            info = self.sdk.unlock(b["passphrase"])
-        except AuthenticationError:
-            self.server.unlock_failures += 1
-            raise AuthenticationError("wrong passphrase") from None
-        self.server.unlock_failures = 0
-        self._json(200, info)
+        pw = _field(b, "passphrase")
+        self._json(200, self.server.check_passphrase(lambda: self.sdk.unlock(pw)))
 
     def r_POST_lock(self, _):
         self.sdk.lock()
@@ -273,7 +340,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_POST_passphrase(self, _):
         b = self._json_body()
-        self.sdk.change_passphrase(b["old"], b["new"])
+        old, new = _field(b, "old"), _field(b, "new")
+        self.server.check_passphrase(lambda: self.sdk.change_passphrase(old, new))
         self._json(200, {"ok": True})
 
     def r_GET_identity(self, path):
@@ -288,10 +356,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_POST_contacts(self, _):
         b = self._json_body()
-        bundle = b["bundle"]
+        bundle = _field(b, "bundle", (str, dict))
         if isinstance(bundle, dict):
             bundle = json.dumps(bundle)
-        self._json(200, self.sdk.add_contact(b["name"], bundle, b["fingerprint"]))
+        self._json(200, self.sdk.add_contact(_field(b, "name"), bundle, _field(b, "fingerprint")))
 
     def r_DELETE_contacts(self, path):
         name = urllib.parse.unquote(path[len("contacts/"):])
@@ -302,45 +370,49 @@ class Handler(BaseHTTPRequestHandler):
         to = o.get("to") or []
         if not isinstance(to, list) or not all(isinstance(t, str) for t in to):
             raise HTTPError(400, "'to' must be a list of contact names")
-        mode = o.get("mode")
+        mode = _field(o, "mode", str, None)
         if mode is not None and mode not in MODES:
             raise HTTPError(400, "mode must be 'normal' or 'fast'")
-        return {"to": to, "include_self": bool(o.get("include_self", True)),
-                "passphrase": o.get("passphrase") or None, "sign": bool(o.get("sign", True)),
-                "tier": o.get("tier"), "mode": mode}
+        return {"to": to, "include_self": _field(o, "include_self", bool, True),
+                "passphrase": _field(o, "passphrase", str, None) or None,
+                "sign": _field(o, "sign", bool, True),
+                "tier": _field(o, "tier", str, None), "mode": mode}
 
     def r_POST_encrypt(self, path):
         if path == "encrypt/file":
             o = self._options()
             data = self._body()
-            name = safe_filename(o.get("name") or "file")
+            name = safe_filename(_field(o, "name", str, None) or "file")
             out = io.BytesIO()
             used = self.sdk.encrypt_stream(io.BytesIO(data), out, kind="file", name=name,
-                                           mime=o.get("mime"), **self._enc_kw(o))
+                                           mime=_field(o, "mime", str, None), **self._enc_kw(o))
             body = out.getvalue()
             self._headers(200, "application/octet-stream", len(body), {
-                "Content-Disposition": f'attachment; filename="{name}.brd"',
+                "Content-Disposition": _disposition(name + ".brd"),
                 "X-Braid-Info": _b64u_json(_enc_info(body, used))})
             self.wfile.write(body)
             return
         if path != "encrypt":
             raise HTTPError(404, "not found")
         b = self._json_body()
-        kind = b.get("kind", "text")
+        kind = _field(b, "kind", str, "text")
         if kind == "text":
-            data = b["text"].encode("utf-8")
+            data = _field(b, "text").encode("utf-8")
         elif kind == "json":
+            if "json" not in b:
+                raise HTTPError(400, "missing field 'json'")
             data = json.dumps(b["json"], sort_keys=True, separators=(",", ":")).encode()
         elif kind in ("bytes", "file"):
-            data = base64.b64decode(b["data_b64"], validate=True)
+            data = base64.b64decode(_field(b, "data_b64"), validate=True)
         else:
             raise HTTPError(400, "kind must be text, json, bytes or file")
+        armor_out = _field(b, "armor", bool, True)
         out = io.BytesIO()
-        used = self.sdk.encrypt_stream(io.BytesIO(data), out, kind=kind, name=b.get("name"),
-                                       **self._enc_kw(b))
+        used = self.sdk.encrypt_stream(io.BytesIO(data), out, kind=kind,
+                                       name=_field(b, "name", str, None), **self._enc_kw(b))
         blob = out.getvalue()
         info = _enc_info(blob, used)
-        if b.get("armor", True):
+        if armor_out:
             self._json(200, {"armored": armor(blob), "info": info})
         else:
             self._json(200, {"data_b64": base64.b64encode(blob).decode(), "info": info})
@@ -349,19 +421,21 @@ class Handler(BaseHTTPRequestHandler):
         if path == "decrypt/file":
             o = self._options()
             data = to_blob(self._body())
-            d, sink = self.sdk.decrypt_stream(io.BytesIO(data), passphrase=o.get("passphrase"))
+            d, sink = self.sdk.decrypt_stream(io.BytesIO(data),
+                                              passphrase=_field(o, "passphrase", str, None))
             body = sink.body.getvalue()
             name = safe_filename(d.name or "decrypted")
             self._headers(200, "application/octet-stream", len(body), {
-                "Content-Disposition": f'attachment; filename="{name}"',
+                "Content-Disposition": _disposition(name),
                 "X-Braid-Info": _b64u_json(d.info())})
             self.wfile.write(body)
             return
         if path != "decrypt":
             raise HTTPError(404, "not found")
         b = self._json_body()
-        src = b["armored"] if b.get("armored") else base64.b64decode(b["data_b64"], validate=True)
-        d = self.sdk.decrypt(src, passphrase=b.get("passphrase") or None)
+        armored = _field(b, "armored", str, None)
+        src = armored if armored else base64.b64decode(_field(b, "data_b64"), validate=True)
+        d = self.sdk.decrypt(src, passphrase=_field(b, "passphrase", str, None) or None)
         out = d.info()
         if d.kind == "text":
             out["text"] = d.text
@@ -380,24 +454,34 @@ def make_server(sdk: Braid, host: str = "127.0.0.1", port: int = 0, token: str |
 
 def write_discovery(srv: BraidHTTPServer, keystore_path: str) -> str:
     """So local scripts can find the running server: <keystore>/server.json."""
-    os.makedirs(keystore_path, exist_ok=True)
+    private_dir(keystore_path)
     p = os.path.join(keystore_path, "server.json")
-    with open(p, "w") as f:
-        json.dump({"url": srv.url, "token": srv.token, "pid": os.getpid()}, f)
+    write_private(p, json.dumps({"url": srv.url, "token": srv.token, "pid": os.getpid()}).encode())
     return p
+
+
+def local_url(url) -> bool:
+    """Only ever talk to (or open a browser at) a server on this machine."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        return u.scheme == "http" and u.hostname in LOCAL_HOSTS and u.port is not None
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 def find_running(keystore_path: str, timeout: float = 2.0) -> dict | None:
     """The server already running for this keystore, if its discovery file is
     current and it accepts the token in it."""
     try:
-        with open(os.path.join(keystore_path, "server.json")) as f:
-            info = json.load(f)
+        with open(os.path.join(keystore_path, "server.json"), "rb") as f:
+            info = safe_json_loads(f.read())
+        if not local_url(info["url"]):
+            return None
         req = urllib.request.Request(info["url"] + "/v1/status",
                                      headers={"Authorization": "Bearer " + info["token"]})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return info if r.status == 200 else None
-    except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError):
+    except (OSError, ValueError, KeyError, TypeError, BraidError, urllib.error.URLError):
         return None
 
 

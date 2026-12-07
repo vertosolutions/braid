@@ -18,7 +18,6 @@ from __future__ import annotations
 import base64
 import binascii
 import io
-import json
 import mimetypes
 import os
 import re
@@ -28,8 +27,9 @@ from dataclasses import dataclass, field
 from typing import BinaryIO
 
 from . import container as C
-from .encoding import Reader, Writer, canonical_json
+from .encoding import Reader, Writer, canonical_json, safe_json_loads
 from .errors import AuthenticationError, BraidError, FormatError, PolicyError
+from .fsutil import discard, open_temp, private_dir, write_private
 from .identity import Identity, PublicBundle
 from .policy import TIER_ORDER, Policy
 from .primitives import ct_eq, hkdf_expand, hkdf_extract, sha512
@@ -40,6 +40,9 @@ ARMOR_BEGIN = "-----BEGIN BRAID MESSAGE-----"
 ARMOR_END = "-----END BRAID MESSAGE-----"
 MAX_ARMOR = 64 * 1024 * 1024
 NAME_RE = re.compile(r"^[A-Za-z0-9 ._@+\-]{1,64}$")
+MIME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}$")
+_RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+             *(f"COM{i}" for i in "0123456789¹²³"), *(f"LPT{i}" for i in "0123456789¹²³")}
 
 
 # ------------------------------------------------------------------- payloads
@@ -49,8 +52,8 @@ def _meta(kind: str, name: str | None, mime: str | None) -> bytes:
     m = {"kind": kind}
     if name:
         m["name"] = safe_filename(name)
-    if mime:
-        m["mime"] = mime[:128]
+    if mime and MIME_RE.match(mime):
+        m["mime"] = mime
     return PAYLOAD_MAGIC + Writer().blob(canonical_json(m)).getvalue()
 
 
@@ -58,11 +61,24 @@ def safe_filename(name: str) -> str:
     """Strip any path and control characters: a received file name must never
     be able to write outside the chosen folder."""
     name = name.replace("\\", "/").split("/")[-1]
+    # isprintable() also drops Unicode format characters such as U+202E (right-to-
+    # left override), which would let "invoice\u202efdp.exe" display as "invoiceexe.pdf".
     name = "".join(ch for ch in name if ch.isprintable() and ch not in '<>:"|?*').strip(" .")
-    if name.upper().split(".")[0] in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(10)),
-                                       *(f"LPT{i}" for i in range(10))}:
+    if name.split(".")[0].rstrip(" ").upper() in _RESERVED:
         name = "_" + name
     return name[:200] or "file"
+
+
+def _clean_meta(m) -> dict:
+    """Metadata arrives from the sender: keep only well-formed fields."""
+    if not isinstance(m, dict) or m.get("kind") not in KINDS:
+        raise FormatError("bad payload header")
+    out = {"kind": m["kind"]}
+    if isinstance(m.get("name"), str) and m["name"]:
+        out["name"] = safe_filename(m["name"])
+    if isinstance(m.get("mime"), str) and MIME_RE.match(m["mime"]):
+        out["mime"] = m["mime"]
+    return out
 
 
 class _Prefixed(io.RawIOBase):
@@ -111,12 +127,7 @@ class _PayloadSink:
                     raise FormatError("payload header too large")
                 if len(self._buf) < 8 + n:
                     return len(data)
-                try:
-                    self.meta = json.loads(bytes(self._buf[8:8 + n]))
-                    if self.meta.get("kind") not in KINDS:
-                        raise FormatError("unknown payload kind")
-                except (ValueError, AttributeError) as e:
-                    raise FormatError("bad payload header") from e
+                self.meta = _clean_meta(safe_json_loads(bytes(self._buf[8:8 + n])))
                 data, self._buf = bytes(self._buf[8 + n:]), bytearray()
             else:
                 return len(data)
@@ -208,11 +219,8 @@ class Keystore:
         return os.path.exists(self._p("identity.id"))
 
     def _write(self, name: str, data: bytes) -> None:
-        os.makedirs(self.path, exist_ok=True)
-        tmp = self._p(name + ".tmp")
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, self._p(name))
+        private_dir(self.path)
+        write_private(self._p(name), data)
 
     @staticmethod
     def _store_key(identity: Identity) -> bytes:
@@ -234,7 +242,11 @@ class Keystore:
         if not self.exists():
             raise BraidError("no identity in this keystore yet")
         with open(self._p("identity.id"), "rb") as f:
-            return Identity.from_bytes(C.unlock(f.read(), passphrase=passphrase))
+            blob = f.read()
+        ident = Identity.from_bytes(C.unlock(blob, passphrase=passphrase))
+        if C.inspect(blob).get("version", 1) < C.VERSION:     # upgrade an old-format file
+            self._write("identity.id", C.lock(ident.to_bytes(), passphrase=passphrase))
+        return ident
 
     def change_passphrase(self, old: str, new: str) -> None:
         if len(new) < 8:
@@ -247,10 +259,13 @@ class Keystore:
         if not os.path.exists(self._p("contacts.brd")):
             return {}
         with open(self._p("contacts.brd"), "rb") as f:
-            raw = C.unlock(f.read(), device_secret=self._store_key(ident))
+            blob = f.read()
+        raw = C.unlock(blob, device_secret=self._store_key(ident))
         out = {}
-        for c in json.loads(raw):
+        for c in safe_json_loads(raw):
             out[c["name"]] = Contact(c["name"], PublicBundle.from_bytes(c["bundle"].encode()), c["added"])
+        if C.inspect(blob).get("version", 1) < C.VERSION:
+            self.save_contacts(ident, out)
         return out
 
     def save_contacts(self, ident: Identity, contacts: dict[str, Contact]) -> None:
@@ -286,7 +301,7 @@ class Decrypted:
 
     @property
     def json(self):
-        return json.loads(self.data or b"null")
+        return safe_json_loads(self.data or b"null")
 
     def info(self) -> dict:
         d = {k: v for k, v in self.__dict__.items() if k != "data"}
@@ -372,7 +387,8 @@ class Braid:
             self._contacts = {}
 
     def change_passphrase(self, old: str, new: str) -> None:
-        self.keystore.change_passphrase(old, new)
+        with self._lock:
+            self.keystore.change_passphrase(old, new)
 
     def _me(self) -> Identity:
         if self._identity is None:
@@ -477,15 +493,15 @@ class Braid:
     def encrypt_file(self, in_path: str, out_path: str | None = None, **kw) -> str:
         out_path = out_path or in_path + ".brd"
         name = os.path.basename(in_path)
-        tmp = out_path + ".part"
+        dst, tmp = open_temp(out_path)
         try:
-            with open(in_path, "rb") as src, open(tmp, "wb") as dst:
+            with open(in_path, "rb") as src, dst:
                 self.encrypt_stream(src, dst, kind="file", name=name,
                                     mime=mimetypes.guess_type(name)[0], **kw)
             os.replace(tmp, out_path)
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
+        except BaseException:
+            discard(tmp)
+            raise
         return out_path
 
     # ---- decryption
@@ -573,8 +589,7 @@ class Braid:
             else:
                 path = out
             state["path"] = path
-            state["tmp"] = path + ".part"
-            state["f"] = open(state["tmp"], "wb")
+            state["f"], state["tmp"] = open_temp(path)
             return state["f"]
 
         with open(in_path, "rb") as src:
@@ -583,10 +598,11 @@ class Braid:
             except BaseException:
                 if "f" in state:
                     state["f"].close()
-                    if os.path.exists(state["tmp"]):
-                        os.remove(state["tmp"])
+                    discard(state["tmp"])
                 raise
         state["f"].close()
+        if os.path.isdir(out):              # never overwrite a file that appeared meanwhile
+            state["path"] = _unique(state["path"])
         os.replace(state["tmp"], state["path"])
         d.path = state["path"]
         return d

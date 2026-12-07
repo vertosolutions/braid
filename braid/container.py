@@ -3,7 +3,8 @@
 Wire layout
 -----------
     MAGIC "BRD\\x01"
-    u32 len | CORE           immutable data header (cipher, chunk size, object id, flags, sender)
+    u32 len | CORE           immutable data header (cipher, chunk size, object id, flags, sender,
+                             data-key commitment)
     u32 len | KEY SECTION    how the data key DK is protected (replaceable: "rewrap")
     RECORD*                  u8 final | u32 len | AEAD ciphertext   (STREAM construction)
     [u32 len | SIGNATURE]    hybrid signature over MAGIC|CORE|RECORDS (if flagged)
@@ -17,7 +18,15 @@ Key hierarchy
     local mode:   same, with ss from Argon2id(passphrase), a device secret, and/or
                   a k-of-n custodian-split secret. No public-key maths at rest.
     DK  = random 256-bit, wrapped under KEK (AEAD, aad = T)
+    commit = HMAC-SHA-256(DK, "braid-v1 dk-commit" | object id), stored in CORE
     data key = HKDF(DK, salt = H(core)) ; chunk nonce = final_flag | 0^3 | counter64
+
+The commitment matters because AES-GCM-SIV and ChaCha20-Poly1305 are not key-
+committing: without it a malicious sender could build records that decrypt
+validly, to different content, under two data keys, and hand each recipient
+(or later a judge) a different one while the signature still verifies. CORE is
+signed and bound into every key-section transcript, so the commitment pins
+exactly one DK, and therefore one plaintext, to the object.
 
 Because DK is wrapped rather than derived, re-protecting an object (new
 recipient, new strands after a policy change, new passphrase, or converting a
@@ -49,7 +58,8 @@ from .signatures import MODE_FAST, MODE_NORMAL, check_mode, signature_mode
 from .strands import KEMS, STRAND_NAMES, STRAND_RELAY
 
 MAGIC = b"BRD\x01"
-VERSION = 1
+VERSION = 2          # 2: CORE carries a data-key commitment
+LEGACY_VERSION = 1   # read only for unsigned, single, local-mode objects (your own files)
 MODE_PUBLIC, MODE_LOCAL, MODE_MULTI = 1, 2, 3
 MAX_RECIPIENTS = 32
 TIER_IDS = {"standard": 1, "high": 2, "maximum": 3}
@@ -69,6 +79,10 @@ ARGON2_MAX = (1024 * 1024, 10, 16)  # 1 GiB cap: a hostile header must not exhau
 
 
 # --------------------------------------------------------------------------- core
+def dk_commitment(dk: bytes, object_id: bytes) -> bytes:
+    return hmac256(dk, lp(b"braid-v1 dk-commit", object_id))
+
+
 @dataclass(frozen=True)
 class Core:
     cipher: int
@@ -76,27 +90,54 @@ class Core:
     object_id: bytes
     flags: int
     sender_fp: bytes
+    dk_commit: bytes = b""
+    version: int = VERSION
 
     def encode(self) -> bytes:
-        return (Writer().u8(VERSION).u8(self.cipher).u32(self.chunk_size).blob(self.object_id)
-                .u8(self.flags).blob(self.sender_fp).getvalue())
+        w = (Writer().u8(self.version).u8(self.cipher).u32(self.chunk_size).blob(self.object_id)
+             .u8(self.flags).blob(self.sender_fp))
+        if self.version >= 2:
+            w.blob(self.dk_commit)
+        return w.getvalue()
 
     @classmethod
     def decode(cls, b: bytes) -> "Core":
         r = Reader(b)
-        if r.u8() != VERSION:
+        version = r.u8()
+        if version not in (VERSION, LEGACY_VERSION):
             raise FormatError("unsupported version")
         cipher = r.u8()
         chunk = r.u32()
         oid = r.blob(64)
         flags = r.u8()
         sfp = r.blob(64)
+        commit = r.blob(64) if version >= 2 else b""
         r.expect_end()
         if cipher not in CIPHER_NAMES or not (MIN_CHUNK <= chunk <= MAX_CHUNK) or len(oid) != 32:
             raise FormatError("bad core")
         if flags & ~FLAG_SIGNED or len(sfp) != (32 if flags & FLAG_SIGNED else 0):
             raise FormatError("bad flags")
-        return cls(cipher, chunk, oid, flags, sfp)
+        if version >= 2 and len(commit) != 32:
+            raise FormatError("bad data-key commitment")
+        return cls(cipher, chunk, oid, flags, sfp, commit, version)
+
+
+def _check_dk(core: Core, dk: bytes) -> None:
+    """Every recovered data key must match the commitment in the (signed) core."""
+    if core.version < 2:
+        return
+    if not ct_eq(dk_commitment(dk, core.object_id), core.dk_commit):
+        raise AuthenticationError("data key does not match the object's commitment")
+
+
+def _check_legacy(core: Core, keysec: bytes) -> None:
+    """Version-1 objects have no data-key commitment. Accept them only where
+    equivocation is impossible: one local key section, no signature."""
+    if core.version >= 2:
+        return
+    if core.flags & FLAG_SIGNED or keysec[:1] != bytes([MODE_LOCAL]):
+        raise FormatError("object made by an older Braid prototype without key commitment; "
+                          "ask the sender to re-encrypt it")
 
 
 # ------------------------------------------------------------- protection targets
@@ -288,8 +329,13 @@ def _argon2(passphrase: str, salt: bytes, params: tuple[int, int, int]) -> bytes
     m, t, p = params
     if not all(lo <= v <= hi for v, lo, hi in zip(params, ARGON2_MIN, ARGON2_MAX)) or m < 8 * p:
         raise PolicyError("Argon2id parameters outside allowed bounds")
-    return Argon2id(salt=salt, length=32, iterations=t, lanes=p, memory_cost=m).derive(
-        passphrase.encode("utf-8"))
+    if not 16 <= len(salt) <= 64:
+        raise FormatError("bad Argon2id salt")
+    try:
+        return Argon2id(salt=salt, length=32, iterations=t, lanes=p, memory_cost=m).derive(
+            passphrase.encode("utf-8"))
+    except (ValueError, MemoryError) as e:
+        raise FormatError("Argon2id could not run with these parameters") from e
 
 
 def _custody_aad(core_bytes: bytes, cid: str, x: int) -> bytes:
@@ -540,17 +586,20 @@ def seal_stream(src: BinaryIO, dst: BinaryIO, to, *,
     targets = list(to) if isinstance(to, (list, tuple)) else [to]
     if not (1 <= len(targets) <= MAX_RECIPIENTS):
         raise ValueError(f"between 1 and {MAX_RECIPIENTS} recipients")
+    if sum(isinstance(t, ToLocal) for t in targets) > 1:
+        raise ValueError("at most one passphrase/local target per object")
     check_mode(signing)
     if signing == MODE_FAST and not all(
             (getattr(t, "policy", None) or Policy.bootstrap()).fast_signatures_allowed()
             for t in targets):
         signing = MODE_NORMAL
     tier = tier_max(*[_target_tier(t, cipher_tier) for t in targets])
-    core = Core(cipher=TIER_CIPHER[tier], chunk_size=chunk_size, object_id=random_bytes(32),
+    dk, oid = random_bytes(32), random_bytes(32)
+    core = Core(cipher=TIER_CIPHER[tier], chunk_size=chunk_size, object_id=oid,
                 flags=FLAG_SIGNED if sign_as else 0,
-                sender_fp=sign_as.bundle().fingerprint if sign_as else b"")
+                sender_fp=sign_as.bundle().fingerprint if sign_as else b"",
+                dk_commit=dk_commitment(dk, oid))
     core_bytes = core.encode()
-    dk = random_bytes(32)
     keysec = _build_keysec(core, core_bytes, dk, targets)
     dst.write(MAGIC + Writer().blob(core_bytes).blob(keysec).getvalue())
     hasher = _object_hasher(core_bytes)
@@ -569,6 +618,9 @@ def _parse_multi(r: Reader) -> list[bytes]:
     if not (2 <= n <= MAX_RECIPIENTS) or any(not s or s[0] not in (MODE_PUBLIC, MODE_LOCAL)
                                              for s in subs):
         raise FormatError("bad multi-recipient section")
+    if sum(s[0] == MODE_LOCAL for s in subs) > 1:
+        # Each local entry costs a full Argon2id run per guess: refuse amplification.
+        raise FormatError("at most one passphrase/local entry per object")
     return subs
 
 
@@ -595,6 +647,7 @@ def _recover_dk(core: Core, core_bytes: bytes, keysec: bytes, as_, res: OpenResu
         for s in cands:
             try:
                 dk = _recover_dk(core, core_bytes, s, as_, res, nested=True)
+                _check_dk(core, dk)      # an injected entry with another key is a miss
                 res.recipients = len(subs)
                 return dk
             except PolicyError:
@@ -623,8 +676,10 @@ def open_stream(src: BinaryIO, dst: BinaryIO, as_: AsRecipient | AsLocal, *,
     min_signature="normal" refuses fast-mode signatures from `sender`."""
     policy = policy or getattr(as_, "policy", None) or Policy.bootstrap()
     core_bytes, core, keysec = _read_header(src)
+    _check_legacy(core, keysec)
     res = OpenResult(mode="", cipher=CIPHER_NAMES[core.cipher])
     dk = _recover_dk(core, core_bytes, keysec, as_, res)
+    _check_dk(core, dk)
     hasher = _object_hasher(core_bytes)
     _decrypt_records(src, dst, core, core_bytes, dk, hasher)
     _finish(src, core, hasher, sender, policy, res, check_mode(min_signature))
@@ -635,19 +690,23 @@ def rewrap(blob: bytes, old: AsRecipient | AsLocal, new: ToRecipient | ToLocal) 
     """Replace only the key section. Data chunks and any signature are copied verbatim."""
     src = io.BytesIO(blob)
     core_bytes, core, keysec = _read_header(src)
+    _check_legacy(core, keysec)
     res = OpenResult(mode="", cipher=CIPHER_NAMES[core.cipher])
     dk = _recover_dk(core, core_bytes, keysec, old, res)
+    _check_dk(core, dk)
     rest = src.read()
     # Verify the data before vouching for it under the new protection.
     _decrypt_records(io.BytesIO(rest), io.BytesIO(), core, core_bytes, dk, _object_hasher(core_bytes))
     targets = list(new) if isinstance(new, (list, tuple)) else [new]
+    if core.version < 2 and (len(targets) != 1 or not isinstance(targets[0], ToLocal)):
+        raise FormatError("re-encrypt this legacy object instead of rewrapping it to others")
     new_keysec = _build_keysec(core, core_bytes, dk, targets)
     return MAGIC + Writer().blob(core_bytes).blob(new_keysec).getvalue() + rest
 
 
 def inspect(blob: bytes) -> dict:
     core_bytes, core, keysec = _read_header(io.BytesIO(blob))
-    info = {"cipher": CIPHER_NAMES[core.cipher], "chunk_size": core.chunk_size,
+    info = {"version": core.version, "cipher": CIPHER_NAMES[core.cipher], "chunk_size": core.chunk_size,
             "signed": bool(core.flags & FLAG_SIGNED), "object_id": core.object_id.hex()}
     if core.flags & FLAG_SIGNED:
         info["sender_fingerprint"] = core.sender_fp.hex()

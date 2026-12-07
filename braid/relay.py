@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from . import shamir
 from .encoding import Reader, Writer, lp
 from .errors import AuthenticationError, FormatError, RelayError
-from .primitives import open_simple, random_bytes, seal_simple
+from .primitives import ct_eq, hmac256, open_simple, random_bytes, seal_simple
 
 SECRET_LEN = 32
 MAX_SUBSET_TRIALS = 512
@@ -28,13 +28,21 @@ def _aad(direction: bytes, transfer_id: bytes, sender: str, recipient: str, inde
               bytes([index]), relay_id.encode())
 
 
+def fetch_proof(device_key: bytes, transfer_id: bytes, recipient: str, relay_id: str) -> bytes:
+    """Proves to a relay that the fetcher holds the recipient's device<->relay key.
+    Without it anyone who saw the key section could drain the mailbox (relays
+    delete on read) and lock the real recipient out."""
+    return hmac256(device_key, lp(b"braid-v1 relay fetch", transfer_id, recipient.encode(),
+                                  relay_id.encode()))
+
+
 class Relay:
     def __init__(self, relay_id: str, operator: str = "", delete_on_read: bool = True):
         self.id = relay_id
         self.operator = operator
         self.delete_on_read = delete_on_read
         self._device_keys: dict[str, bytes] = {}
-        self._mailbox: dict[tuple[bytes, str], tuple[int, bytes]] = {}
+        self._mailbox: dict[tuple[bytes, str], tuple[int, str, bytes]] = {}
         # Everything this relay ever saw in the clear. Used by the pentest to model
         # a compromised relay operator.
         self.observed_shares: list[tuple[bytes, int, bytes]] = []
@@ -57,7 +65,10 @@ class Relay:
         down = seal_simple(kr, share, _aad(b"down", transfer_id, sender, recipient, index, self.id))
         self._mailbox[(transfer_id, recipient)] = (index, sender, down)
 
-    def fetch(self, transfer_id: bytes, recipient: str):
+    def fetch(self, transfer_id: bytes, recipient: str, proof: bytes):
+        kr = self._device_keys.get(recipient)
+        if kr is None or not ct_eq(proof, fetch_proof(kr, transfer_id, recipient, self.id)):
+            raise RelayError(f"relay {self.id}: fetch not authorised")
         item = self._mailbox.get((transfer_id, recipient))
         if item is not None and self.delete_on_read:
             del self._mailbox[(transfer_id, recipient)]
@@ -136,7 +147,8 @@ def decap_candidates(network: RelayNetwork, me: RelayEnrollment, ct: bytes):
             if rid not in me.keys:
                 continue
             try:
-                item = network.get(rid).fetch(tid, me.device_id)
+                item = network.get(rid).fetch(tid, me.device_id,
+                                              fetch_proof(me.keys[rid], tid, me.device_id, rid))
             except RelayError:
                 continue
             if item is None:

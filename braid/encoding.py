@@ -98,6 +98,56 @@ def lp(*parts: bytes) -> bytes:
     return w.getvalue()
 
 
+MAX_JSON_INT_DIGITS = 640      # Python < 3.11 parses huge integers in quadratic time
+MAX_JSON_DEPTH = 64
+
+
+def _bounded_int(s: str) -> int:
+    if len(s) > MAX_JSON_INT_DIGITS:
+        raise FormatError("number too long")
+    return int(s)
+
+
+def _no_constants(name: str):
+    raise FormatError(f"{name} is not valid JSON")
+
+
+def _depth_ok(raw: bytes | str) -> bool:
+    """Cheap pre-scan so deeply nested input fails fast instead of recursing."""
+    depth = 0
+    in_str = esc = False
+    for ch in (raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else raw):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                return False
+        elif ch in "]}":
+            depth -= 1
+    return True
+
+
+def safe_json_loads(raw: bytes | str):
+    """json.loads for attacker-controlled input: bounded integers, bounded
+    nesting, no NaN/Infinity. Every failure is a FormatError."""
+    try:
+        if not _depth_ok(raw):
+            raise FormatError("JSON nested too deeply")
+        return json.loads(raw, parse_int=_bounded_int, parse_constant=_no_constants)
+    except FormatError:
+        raise
+    except (ValueError, RecursionError, TypeError) as e:
+        raise FormatError("invalid JSON") from e
+
+
 def canonical_json(obj) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 

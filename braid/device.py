@@ -13,6 +13,7 @@ import os
 import sys
 
 from .errors import BraidError
+from .fsutil import create_private, private_dir
 from .primitives import random_bytes
 
 
@@ -52,11 +53,12 @@ def default_path() -> str:
 
 def get_or_create(path: str | None = None) -> bytes:
     path = path or default_path()
-    if os.path.exists(path):
-        with open(path, "rb") as f:
-            return _dpapi(f.read(), protect=False)
-    secret = random_bytes(32)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(_dpapi(secret, protect=True))
-    return secret
+    if not os.path.exists(path):
+        secret = random_bytes(32)
+        private_dir(os.path.dirname(path))
+        # Exclusive create: if two processes race, both end up with the winner's
+        # secret instead of one silently locking files with a key that is then lost.
+        if create_private(path, _dpapi(secret, protect=True)):
+            return secret
+    with open(path, "rb") as f:
+        return _dpapi(f.read(), protect=False)

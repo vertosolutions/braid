@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import time
 
-from .encoding import b64d, b64e, canonical_json
+from .encoding import b64d, b64e, canonical_json, safe_json_loads
 from .errors import FormatError, PolicyError
 from .policy import TIER_ORDER, Policy
 from .primitives import random_bytes, sha256
@@ -25,14 +25,19 @@ class PublicBundle:
         try:
             if body["format"] != "braid-bundle/1" or body["tier"] not in TIER_ORDER:
                 raise FormatError("bad bundle")
+            if not isinstance(body["name"], str) or not 1 <= len(body["name"]) <= 256:
+                raise FormatError("bad bundle name")
             self._vk = HybridVerifyKey.from_dict(body["sig_key"])
             self._kem = {STRAND_IDS[n]: b64d(v) for n, v in body["kem"].items()}
             if set(self._kem) != set(KEMS):
                 raise FormatError("bundle must carry every KEM strand key")
             relay = body.get("relay")
             if relay is not None:
-                if not (isinstance(relay["device_id"], str) and isinstance(relay["relays"], list)
-                        and 2 <= int(relay["threshold"]) <= len(relay["relays"]) <= 255):
+                rl, k = relay["relays"], relay["threshold"]
+                if not (isinstance(relay["device_id"], str) and isinstance(rl, list)
+                        and all(isinstance(x, str) and 0 < len(x) <= 256 for x in rl)
+                        and len(set(rl)) == len(rl) and type(k) is int
+                        and 2 <= k <= len(rl) <= 255):
                     raise FormatError("bad relay section")
             elif body["tier"] == "maximum":
                 raise FormatError("maximum tier bundle needs a relay section")
@@ -76,9 +81,8 @@ class PublicBundle:
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "PublicBundle":
-        import json
         try:
-            d = json.loads(data)
+            d = safe_json_loads(data)
             return cls(d["body"], b64d(d["sig"]))
         except (ValueError, KeyError, TypeError) as e:
             raise FormatError("malformed bundle") from e
@@ -160,8 +164,8 @@ class Identity:
 
     def save(self, path: str, passphrase: str, device_secret: bytes | None = None) -> None:
         from .container import lock
-        with open(path, "wb") as f:
-            f.write(lock(self.to_bytes(), passphrase=passphrase, device_secret=device_secret))
+        from .fsutil import write_private
+        write_private(path, lock(self.to_bytes(), passphrase=passphrase, device_secret=device_secret))
 
     @classmethod
     def load(cls, path: str, passphrase: str, device_secret: bytes | None = None) -> "Identity":

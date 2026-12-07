@@ -37,8 +37,12 @@ class BraidClient:
     @classmethod
     def local(cls, keystore: str | None = None) -> "BraidClient":
         path = keystore or os.environ.get("BRAID_HOME") or os.path.join(os.path.expanduser("~"), ".braid")
-        with open(os.path.join(path, "server.json")) as f:
-            d = json.load(f)
+        from .encoding import safe_json_loads
+        from .server import local_url
+        with open(os.path.join(path, "server.json"), "rb") as f:
+            d = safe_json_loads(f.read())
+        if not local_url(d.get("url")):
+            raise ValueError("server.json does not point at a server on this machine")
         return cls(d["url"], d["token"])
 
     def _req(self, method: str, path: str, body: bytes | None = None, ctype: str | None = None,

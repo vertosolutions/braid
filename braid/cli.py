@@ -25,6 +25,7 @@ import sys
 
 from . import container, device
 from .errors import BraidError
+from .fsutil import discard, open_temp
 from .identity import Identity, PublicBundle
 
 
@@ -46,15 +47,14 @@ def _read(path: str) -> bytes:
 def _atomic_write_stream(path: str, fn) -> None:
     """Write to a temp file and rename only on success, so a failed
     authentication never leaves partial plaintext behind."""
-    tmp = path + ".part"
+    f, tmp = open_temp(path)
     try:
-        with open(tmp, "wb") as f:
+        with f:
             result = fn(f)
         os.replace(tmp, path)
         return result
     except BaseException:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+        discard(tmp)
         raise
 
 
@@ -110,10 +110,15 @@ def main(argv=None) -> int:
 
     try:
         if a.cmd == "identity":
+            bpath = os.path.splitext(a.out)[0] + ".bundle"
+            if os.path.abspath(bpath) == os.path.abspath(a.out):
+                sys.exit("braid: --out must not end in .bundle (that name is used for the public key)")
+            for p in (a.out, bpath):
+                if os.path.exists(p):
+                    sys.exit(f"braid: {p} already exists; refusing to overwrite a key file")
             ident = Identity.generate(a.name, a.tier)
             ident.save(a.out, _pass("New identity passphrase: ", confirm=True),
                        device.get_or_create() if a.device else None)
-            bpath = os.path.splitext(a.out)[0] + ".bundle"
             with open(bpath, "wb") as f:
                 f.write(ident.bundle().to_bytes())
             print(f"identity: {a.out}\nbundle:   {bpath}\nfingerprint: {ident.bundle().fingerprint.hex()}")
@@ -136,6 +141,9 @@ def main(argv=None) -> int:
                 res = _atomic_write_stream(a.out, lambda dst: container.open_stream(
                     src, dst, container.AsRecipient(me), sender=sender,
                     min_signature="normal" if a.require_normal else "fast"))
+            if res.signed and not res.sender_verified:
+                print("warning: the object is signed, but the signature was NOT checked; pass "
+                      "--from SENDER.bundle to verify who sent it", file=sys.stderr)
             print(json.dumps(res.__dict__, indent=2))
         elif a.cmd == "lock":
             to = container.ToLocal(_pass("Passphrase: ", confirm=True),
